@@ -1,0 +1,6 @@
+{
+  "name": "ZL Chat",
+  "description": "Serviço de mensagens em tempo real com histórico de conversas salvo na nuvem usando React, Node.js, Firebase Auth e Firestore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
