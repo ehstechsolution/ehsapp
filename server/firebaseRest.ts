@@ -3,14 +3,16 @@ import path from 'path';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 
-export enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
-}
+export const OperationType = {
+  CREATE: 'create',
+  UPDATE: 'update',
+  DELETE: 'delete',
+  LIST: 'list',
+  GET: 'get',
+  WRITE: 'write',
+} as const;
+
+export type OperationType = (typeof OperationType)[keyof typeof OperationType];
 
 export interface FirestoreErrorInfo {
   error: string;
@@ -48,8 +50,34 @@ interface FirebaseAppletConfig {
 
 function loadServerFirebaseConfig(): FirebaseAppletConfig {
   const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  const raw = fs.readFileSync(configPath, 'utf-8');
-  return JSON.parse(raw) as FirebaseAppletConfig;
+  let fileConfig: Partial<FirebaseAppletConfig> = {};
+  if (fs.existsSync(configPath)) {
+    const raw = fs.readFileSync(configPath, 'utf-8');
+    fileConfig = JSON.parse(raw) as Partial<FirebaseAppletConfig>;
+  }
+
+  const projectId = process.env.FIREBASE_PROJECT_ID || fileConfig.projectId || '';
+  const apiKey = process.env.FIREBASE_API_KEY || fileConfig.apiKey || '';
+  const authDomain = process.env.FIREBASE_AUTH_DOMAIN || fileConfig.authDomain || '';
+  const appId = process.env.FIREBASE_APP_ID || fileConfig.appId || '';
+  const firestoreDatabaseId =
+    process.env.FIREBASE_DATABASE_ID || fileConfig.firestoreDatabaseId || '(default)';
+
+  if (!projectId || !apiKey || !authDomain || !appId) {
+    throw new Error(
+      'Missing Firebase server configuration. Provide firebase-applet-config.json or FIREBASE_* environment variables.'
+    );
+  }
+
+  return {
+    projectId,
+    apiKey,
+    authDomain,
+    appId,
+    firestoreDatabaseId,
+    storageBucket: process.env.FIREBASE_STORAGE_BUCKET || fileConfig.storageBucket,
+    messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID || fileConfig.messagingSenderId,
+  };
 }
 
 const serverConfig = loadServerFirebaseConfig();
