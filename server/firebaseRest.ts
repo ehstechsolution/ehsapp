@@ -1,7 +1,6 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
 
 export const OperationType = {
   CREATE: 'create',
@@ -86,11 +85,39 @@ const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${encodeURI
   serverConfig.projectId
 )}/databases/${encodeURIComponent(DATABASE_ID)}/documents`;
 
-const adminApp = getApps().length
-  ? getApp()
-  : initializeApp({ projectId: serverConfig.projectId });
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 
-const adminAuth = getAuth(adminApp);
+let cachedCerts: Record<string, string> = {};
+let certsExpiresAt = 0;
+
+async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && Object.keys(cachedCerts).length > 0 && Date.now() < certsExpiresAt) {
+    return cachedCerts;
+  }
+  const res = await fetch(GOOGLE_CERTS_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Google public keys: ${res.status}`);
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  cachedCerts = (await res.json()) as Record<string, string>;
+  certsExpiresAt = Date.now() + maxAgeSec * 1000;
+  return cachedCerts;
+}
+
+export interface DecodedFirebaseToken {
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+  picture?: string;
+  exp?: number;
+  firebase?: {
+    sign_in_provider?: string;
+  };
+}
 
 export function getFirebaseProjectInfo() {
   return {
@@ -122,9 +149,84 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function verifyFirebaseIdToken(idToken: string) {
-  const decoded = await adminAuth.verifyIdToken(idToken);
-  return decoded;
+export async function verifyFirebaseIdToken(idToken: string): Promise<DecodedFirebaseToken> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new Error('Malformed Firebase ID token.');
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Invalid Firebase ID token algorithm or key ID.');
+  }
+
+  let certs = await fetchGooglePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await fetchGooglePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    throw new Error('Matching Google signing certificate not found.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const isValidSig = verifier.verify(certPem, Buffer.from(signatureB64, 'base64url'));
+  if (!isValidSig) {
+    throw new Error('Invalid Firebase ID token signature.');
+  }
+
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+    picture?: string;
+    firebase?: { sign_in_provider?: string };
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIssuer = `https://securetoken.google.com/${serverConfig.projectId}`;
+
+  if (payload.aud !== serverConfig.projectId) {
+    throw new Error('Token audience mismatch.');
+  }
+  if (payload.iss !== expectedIssuer) {
+    throw new Error('Token issuer mismatch.');
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
+    throw new Error('Invalid token subject.');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec - 30) {
+    throw new Error('Firebase ID token expired.');
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 60) {
+    throw new Error('Invalid token issued-at timestamp.');
+  }
+  if (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 60) {
+    throw new Error('Invalid token auth_time.');
+  }
+
+  return {
+    uid: payload.sub,
+    email: payload.email,
+    email_verified: payload.email_verified,
+    name: payload.name,
+    picture: payload.picture,
+    exp: payload.exp,
+    firebase: payload.firebase,
+  };
 }
 
 export async function refreshFirebaseIdToken(refreshToken: string): Promise<{

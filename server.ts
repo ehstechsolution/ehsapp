@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -28,7 +27,30 @@ import {
   sanitizeString,
 } from './server/validation.ts';
 
-dotenv.config();
+function loadDotEnv() {
+  const envPath = path.resolve(process.cwd(), '.env');
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIndex = line.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = line.slice(0, eqIndex).trim();
+    let val = line.slice(eqIndex + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
+
+loadDotEnv();
 
 interface SessionRecord {
   id: string;
@@ -1382,7 +1404,7 @@ async function startServer() {
 
   // Mount Vite middleware in development or serve built dist/ in production
   const distDir = path.resolve(process.cwd(), 'dist');
-  const hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
+  let hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
   const isProduction =
     process.env.NODE_ENV === 'production' ||
     (process.env.NODE_ENV !== 'development' && hasBuiltDist);
@@ -1395,6 +1417,11 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
+    if (!hasBuiltDist) {
+      const { build } = await import('vite');
+      await build();
+      hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
+    }
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
